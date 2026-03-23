@@ -3,6 +3,7 @@
 // ===============================
 const express = require("express");
 const cors = require("cors");
+const helmet = require("helmet");
 const mongoose = require("mongoose");
 const OpenAI = require("openai");
 const bcrypt = require("bcryptjs");
@@ -31,6 +32,7 @@ const upload = multer({ storage: multer.memoryStorage() });
 // ===============================
 app.use("/api/webhook", express.raw({ type: "application/json" }));
 app.use(express.json({ limit: "10kb" }));
+app.use(helmet());
 
 app.use(cors({
   origin: [
@@ -49,6 +51,18 @@ const chatLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
   message: { reply: "Too many messages. Please wait a few minutes before trying again." }
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: { error: "Too many attempts. Please wait before trying again." }
+});
+
+const historyLimiter = rateLimit({
+  windowMs: 1 * 60 * 1000,
+  max: 20,
+  message: []
 });
 
 // ===============================
@@ -175,7 +189,7 @@ app.get("/", (req, res) => {
 // REGISTER COMPANY
 // ===============================
 
-app.post("/api/register", async (req, res) => {
+app.post("/api/register", authLimiter, async (req, res) => {
   try {
     const { name, email, password, plan } = req.body;
 
@@ -225,7 +239,7 @@ app.post("/api/register", async (req, res) => {
 // ===============================
 // LOGIN
 // ===============================
-app.post("/api/login", async (req, res) => {
+app.post("/api/login", authLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
 
@@ -233,12 +247,9 @@ app.post("/api/login", async (req, res) => {
       return res.status(400).json({ error: "Email and password required" });
 
     const company = await Company.findOne({ email });
-    if (!company)
-      return res.status(404).json({ error: "Company not registered" });
-
-    const passwordMatch = await bcrypt.compare(password, company.password);
-    if (!passwordMatch)
-      return res.status(401).json({ error: "Invalid password" });
+    const passwordMatch = company ? await bcrypt.compare(password, company.password) : false;
+    if (!company || !passwordMatch)
+      return res.status(401).json({ error: "Invalid email or password" });
 
     const token = jwt.sign(
       { companyId: company.companyId, role: company.role },
@@ -266,6 +277,9 @@ if (!company)
 
     if (!req.file)
       return res.status(400).json({ error: "No PDF uploaded" });
+
+    if (req.file.mimetype !== "application/pdf")
+      return res.status(400).json({ error: "Only PDF files are allowed" });
 
 // Check PDF limit
 const pdfLimits = PLAN_LIMITS[company.plan] || PLAN_LIMITS.free;
@@ -418,8 +432,21 @@ app.post("/api/update-settings", authenticateToken, async (req, res) => {
     const sanitizedBotName = sanitizeHtml(botName || "", { allowedTags: [], allowedAttributes: {} });
     const sanitizedSystemPrompt = sanitizeHtml(systemPrompt || "", { allowedTags: [], allowedAttributes: {} });
     const sanitizedOpeningMessage = sanitizeHtml(openingMessage || "", { allowedTags: [], allowedAttributes: {} });
-    const sanitizedLogoUrl = sanitizeHtml(logoUrl || "", { allowedTags: [], allowedAttributes: {} });
-    const sanitizedBubbleLogoUrl = sanitizeHtml(bubbleLogoUrl || "", { allowedTags: [], allowedAttributes: {} });
+
+    const isValidHttpUrl = (str) => {
+      if (!str) return true;
+      try {
+        const url = new URL(str);
+        return url.protocol === "http:" || url.protocol === "https:";
+      } catch {
+        return false;
+      }
+    };
+    if (!isValidHttpUrl(logoUrl) || !isValidHttpUrl(bubbleLogoUrl))
+      return res.status(400).json({ error: "Invalid URL format for logo fields" });
+
+    const sanitizedLogoUrl = logoUrl ? new URL(logoUrl).toString() : "";
+    const sanitizedBubbleLogoUrl = bubbleLogoUrl ? new URL(bubbleLogoUrl).toString() : "";
 
     const updatedCompany = await Company.findOneAndUpdate(
         { companyId },
@@ -487,7 +514,7 @@ app.get("/api/get-settings", async (req, res) => {
       accentColor: company.accentColor,
       textColor: company.textColor,
       botBubbleColor: company.botBubbleColor,
-      systemPrompt: company.systemPromp,
+      systemPrompt: company.systemPrompt,
       bubbleLogoUrl: company.bubbleLogoUrl,
       bubbleColor: company.bubbleColor,
       plan: company.plan
@@ -507,6 +534,9 @@ app.post("/chat", chatLimiter, async (req, res) => {
 
   if (!message || !userId || !companyId)
     return res.status(400).json({ reply: "Missing required fields." });
+
+  if (typeof message !== "string" || typeof userId !== "string" || typeof companyId !== "string")
+    return res.status(400).json({ reply: "Invalid request." });
 
   if (message.length > 1000)
   return res.status(400).json({ reply: "Message too long. Please keep it under 1000 characters." });
@@ -601,7 +631,7 @@ if (messageCount >= limits.messages)
 // ===============================
 // LOAD CHAT HISTORY
 // ===============================
-app.get("/history", async (req, res) => {
+app.get("/history", historyLimiter, async (req, res) => {
   const { userId, companyId } = req.query;
 
   if (!userId || !companyId)
